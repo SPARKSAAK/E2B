@@ -1,30 +1,6 @@
 import { defaultUsername, Username } from '../../connectionConfig'
-import {
-  FileNotFoundError,
-  InvalidArgumentError,
-  SandboxError,
-} from '../../errors'
-import { EntryInfo, Filesystem, FileType, WriteEntry } from '.'
-
-const BROKEN_SYMLINK_MARKERS = [
-  'too many levels of symbolic links',
-  'not a directory',
-  'no such file or directory',
-  'is a directory',
-]
-
-function isBrokenSymlinkError(err: unknown): boolean {
-  if (err instanceof FileNotFoundError || err instanceof InvalidArgumentError) {
-    return true
-  }
-  if (err instanceof SandboxError) {
-    const msg = err.message.toLowerCase().trim()
-    const idx = msg.lastIndexOf(': ')
-    const reason = (idx === -1 ? msg : msg.slice(idx + 2)).trim()
-    return BROKEN_SYMLINK_MARKERS.includes(reason)
-  }
-  return false
-}
+import { FileNotFoundError, InvalidArgumentError } from '../../errors'
+import { EntryInfo, Filesystem, FileType } from '.'
 
 export interface FilesystemOpts {
   user?: Username
@@ -59,18 +35,6 @@ export function resolveUserHome(user?: Username): string {
     return '/root'
   }
   return `/home/${effectiveUser}`
-}
-
-function isPathInside(
-  parentReal: string,
-  childReal: string,
-  sep: string
-): boolean {
-  if (childReal === parentReal) {
-    return true
-  }
-  const prefix = parentReal.endsWith(sep) ? parentReal : parentReal + sep
-  return childReal.startsWith(prefix)
 }
 
 export interface SandboxPathMkdirOpts extends FilesystemOpts {
@@ -158,13 +122,6 @@ export class SandboxPath {
     return this.pathStr
   }
 
-  resolvedPosixPath(): string {
-    if (this.isAbsolute()) {
-      return this.pathStr
-    }
-    return normalizePosix(`${resolveUserHome(this.user)}/${this.pathStr}`)
-  }
-
   join(...other: Array<string | SandboxPath>): SandboxPath {
     let cur = this.pathStr
     for (const part of other) {
@@ -194,22 +151,6 @@ export class SandboxPath {
     return this.withName(`${this.stem}${suffix}`)
   }
 
-  relativeTo(other: string | SandboxPath): string {
-    const base =
-      other instanceof SandboxPath
-        ? other.resolvedPosixPath()
-        : normalizePosix(other)
-    const target = this.resolvedPosixPath()
-    if (target === base) return '.'
-    const prefix = base === '/' ? '/' : `${base}/`
-    if (!target.startsWith(prefix)) {
-      throw new InvalidArgumentError(
-        `'${target}' is not in the subpath of '${base}'`
-      )
-    }
-    return target.slice(prefix.length)
-  }
-
   async exists(opts?: FilesystemOpts): Promise<boolean> {
     return this.fs.exists(this.pathStr, this.withUserOpts(opts))
   }
@@ -221,10 +162,10 @@ export class SandboxPath {
   async isDir(opts?: FilesystemOpts): Promise<boolean> {
     try {
       const info = await this.stat(opts)
-      if (info.type === FileType.DIR) return true
       return (
-        info.type === FileType.SYMLINK &&
-        info.symlinkTargetType === FileType.DIR
+        info.type === FileType.DIR ||
+        (info.type === FileType.SYMLINK &&
+          info.symlinkTargetType === FileType.DIR)
       )
     } catch (err) {
       if (err instanceof FileNotFoundError) return false
@@ -235,10 +176,10 @@ export class SandboxPath {
   async isFile(opts?: FilesystemOpts): Promise<boolean> {
     try {
       const info = await this.stat(opts)
-      if (info.type === FileType.FILE) return true
       return (
-        info.type === FileType.SYMLINK &&
-        info.symlinkTargetType === FileType.FILE
+        info.type === FileType.FILE ||
+        (info.type === FileType.SYMLINK &&
+          info.symlinkTargetType === FileType.FILE)
       )
     } catch (err) {
       if (err instanceof FileNotFoundError) return false
@@ -346,142 +287,5 @@ export class SandboxPath {
     const targetStr = target instanceof SandboxPath ? target.pathStr : target
     await this.fs.rename(this.pathStr, targetStr, this.withUserOpts(opts))
     return this.withPath(targetStr, opts?.user)
-  }
-
-  /**
-   * Copy a local file or directory tree recursively into this sandbox path.
-   * Symlinks are not followed.
-   */
-  async copyFrom(
-    localPath: string,
-    opts?: FilesystemOpts
-  ): Promise<SandboxPath> {
-    const fsPromises = await import('node:fs/promises')
-    const nodePath = await import('node:path')
-
-    const srcStat = await fsPromises.lstat(localPath)
-    if (srcStat.isSymbolicLink()) {
-      throw new InvalidArgumentError(`Refusing to copy symlink: ${localPath}`)
-    }
-    if (srcStat.isFile()) {
-      const content = await fsPromises.readFile(localPath)
-      await this.writeBytes(new Uint8Array(content), opts)
-      return this
-    }
-    if (!srcStat.isDirectory()) {
-      throw new InvalidArgumentError(
-        `Refusing to copy non-regular file: ${localPath}`
-      )
-    }
-
-    const srcReal = await fsPromises.realpath(localPath)
-    await this.mkdir({ ...opts, parents: true, existOk: true })
-
-    const filesToWrite: WriteEntry[] = []
-
-    const walkLocal = async (dir: string, relBase: string): Promise<void> => {
-      const dirEntries = await fsPromises.readdir(dir, { withFileTypes: true })
-      for (const entry of dirEntries) {
-        if (entry.isSymbolicLink()) {
-          continue
-        }
-        const fullPath = nodePath.join(dir, entry.name)
-        const entryStat = await fsPromises.lstat(fullPath)
-        if (
-          entryStat.isSymbolicLink() ||
-          (!entryStat.isDirectory() && !entryStat.isFile())
-        ) {
-          continue
-        }
-        const entryReal = await fsPromises.realpath(fullPath)
-        if (!isPathInside(srcReal, entryReal, nodePath.sep)) {
-          continue
-        }
-        const relPosix = relBase ? `${relBase}/${entry.name}` : entry.name
-        if (entryStat.isDirectory()) {
-          await this.join(relPosix).mkdir({
-            ...opts,
-            parents: true,
-            existOk: true,
-          })
-          await walkLocal(fullPath, relPosix)
-        } else if (entryStat.isFile()) {
-          const data = await fsPromises.readFile(fullPath)
-          filesToWrite.push({
-            path: this.join(relPosix).asPosix(),
-            data: data.buffer.slice(
-              data.byteOffset,
-              data.byteOffset + data.byteLength
-            ),
-          })
-        }
-      }
-    }
-
-    await walkLocal(localPath, '')
-
-    if (filesToWrite.length > 0) {
-      await this.fs.writeFiles(filesToWrite, this.withUserOpts(opts))
-    }
-
-    return this
-  }
-
-  /**
-   * Copy this sandbox file or directory tree recursively to `localPath`.
-   */
-  async copyTo(localPath: string, opts?: FilesystemOpts): Promise<string> {
-    const fsPromises = await import('node:fs/promises')
-    const nodePath = await import('node:path')
-
-    if (await this.isFile(opts)) {
-      await fsPromises.mkdir(nodePath.dirname(localPath), { recursive: true })
-      const bytes = await this.readBytes(opts)
-      await fsPromises.writeFile(localPath, bytes)
-      return localPath
-    }
-
-    await fsPromises.mkdir(localPath, { recursive: true })
-    const walkRemote = async (
-      remoteDir: SandboxPath,
-      localDir: string
-    ): Promise<void> => {
-      const entries = await this.fs.list(remoteDir.asPosix(), {
-        ...this.withUserOpts(opts),
-        depth: 1,
-      })
-      for (const entry of entries) {
-        const childRemote = remoteDir.join(entry.name)
-        const childLocal = nodePath.join(localDir, entry.name)
-        if (entry.type === FileType.DIR) {
-          await fsPromises.mkdir(childLocal, { recursive: true })
-          await walkRemote(childRemote, childLocal)
-        } else if (
-          entry.type === FileType.FILE ||
-          (entry.type === FileType.SYMLINK &&
-            entry.symlinkTargetType === FileType.FILE)
-        ) {
-          const bytes = await childRemote.readBytes(opts)
-          await fsPromises.writeFile(childLocal, bytes)
-        } else if (
-          entry.type === FileType.SYMLINK &&
-          entry.symlinkTargetType === undefined
-        ) {
-          // Older envd runtimes do not report symlinkTargetType;
-          // attempt to read as a file and skip if it is a dir/dangling link.
-          try {
-            const bytes = await childRemote.readBytes(opts)
-            await fsPromises.writeFile(childLocal, bytes)
-          } catch (err) {
-            if (!isBrokenSymlinkError(err)) {
-              throw err
-            }
-          }
-        }
-      }
-    }
-
-    await walkRemote(this, localPath)
-    return localPath
   }
 }
